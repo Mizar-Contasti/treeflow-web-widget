@@ -367,6 +367,14 @@ Desde la 1.3.20 el widget puede sonar cuando responde el bot o un asesor. Se act
 - Los navegadores no dejan sonar nada hasta que la persona hace clic, toca o escribe en la página. El widget prepara el audio con ese primer gesto, en cualquier parte de la página; lo que llegue antes, llega en silencio.
 - Con el sonido activado, la cabecera tiene una campana para que el visitante lo silencie. Se recuerda en su navegador, por bot (`localStorage`, clave `treeflow-sonido-silenciado:<tree-id>`). Al volver a activarlo suena una vez.
 
+## 🔁 Atención humana y recarga de la página
+
+Sin una atención abierta, cada carga de la página empieza una conversación nueva. Desde la 1.3.23, si la conversación se transfirió a un asesor y en Treeflow está activo **Conservar la conversación del widget al recargar** (Herramientas › Transferencias), recargar o cambiar de página mantiene la misma sesión: el widget repinta los mensajes y vuelve a conectarse con el asesor.
+
+- La sesión se recuerda en el navegador del visitante, por bot (`localStorage`, clave `treeflow-atencion:<tree-id>`). Se borra cuando la atención termina o el visitante cierra la conversación.
+- Antes de repintar, el widget confirma con el servidor que la atención sigue abierta. Mientras responde, el chat puede tardar hasta 4 segundos en aparecer.
+- El historial trae sólo texto: los adjuntos del visitante no vuelven a mostrarse.
+
 ## 🌐 Compatibilidad
 
 - **Navegadores**: Chrome 54+, Firefox 63+, Safari 10.1+, Edge 79+

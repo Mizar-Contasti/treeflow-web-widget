@@ -163,6 +163,10 @@ class TreeFlowWidget extends HTMLElement {
     // antes de pintar por primera vez.
     this.config = this.getConfiguration();
     await this.loadRemoteConfig();
+    this.config = this.getConfiguration();
+    // Antes de pintar: así el visitante no puede escribir en una sesión nueva
+    // mientras se averigua si tenía una atención abierta.
+    const atencion = this.config.enabled === false ? null : await this.recuperarAtencion();
     this.remoteConfigReady = true;
     this.config = this.getConfiguration();
 
@@ -175,11 +179,15 @@ class TreeFlowWidget extends HTMLElement {
     this.render();
     this.setupEventListeners();
     this.startViewportListener();
+    if (atencion && this.isConnected) this.retomarAtencion(atencion);
 
     if (this.config.openOnStart && this.chatState === 'closed') {
       this.skipNextAnimation = true;
       this.open();
     }
+
+    // Una conversación retomada ya empezó: ni disparador ni evento de inicio.
+    if (atencion) return;
 
     if (this.config.startTrigger && this.config.startTrigger.name && this.messages.length === 0) {
       setTimeout(() => {
@@ -314,13 +322,82 @@ class TreeFlowWidget extends HTMLElement {
     }
   }
 
-  // Cada carga del navegador es una conversación nueva: no se persiste en
-  // localStorage a propósito. Si se guardara, recargar la página reutilizaría
-  // la misma sesión en el backend (la conversación seguiría donde se quedó,
-  // aunque visualmente el saludo de inicio se repita) en vez de arrancar
-  // limpia desde el principio.
+  // Cada carga del navegador es una conversación nueva, a propósito: arranca
+  // limpia desde el principio. La única excepción es una atención humana abierta
+  // con «Guardar la conversación del widget»: su sesión se guarda en
+  // localStorage y `recuperarAtencion` la cambia por ésta al volver a cargar.
   getOrCreateSessionId() {
     return 'session-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);
+  }
+
+  claveDeAtencion() {
+    return `treeflow-atencion:${this.config.treeId || ''}`;
+  }
+
+  guardarSesion() {
+    try {
+      window.localStorage.setItem(this.claveDeAtencion(), this.sessionId);
+    } catch (e) { /* sin almacenamiento no hay recuperación */ }
+  }
+
+  /** Sólo borra si lo guardado es esa sesión: otra pestaña puede tener la suya. */
+  olvidarSesion(sessionId) {
+    try {
+      if (window.localStorage.getItem(this.claveDeAtencion()) === sessionId) {
+        window.localStorage.removeItem(this.claveDeAtencion());
+      }
+    } catch (e) { /* sin almacenamiento */ }
+  }
+
+  /** Si quedó una atención abierta, adopta su sesión y devuelve el historial. El
+   *  backend es quien dice si sigue viva; si ya no, se olvida y se empieza de cero.
+   *  Si no contesta, también se empieza de cero, pero la sesión se conserva para
+   *  la siguiente carga. */
+  async recuperarAtencion() {
+    let guardada = null;
+    try {
+      guardada = window.localStorage.getItem(this.claveDeAtencion());
+    } catch (e) { /* sin almacenamiento */ }
+    if (!guardada || !this.config.treeId) return null;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 4000) : null;
+    try {
+      const url = `${this.baseDelBackend()}/live-chat/visitor/${encodeURIComponent(guardada)}/history`
+        + `?tree_id=${encodeURIComponent(this.config.treeId)}`;
+      const res = await fetch(url, controller ? { signal: controller.signal, cache: 'no-store' } : { cache: 'no-store' });
+      if (!res.ok) return null;
+      const historial = await res.json();
+      if (!historial.restore) {
+        this.olvidarSesion(guardada);
+        return null;
+      }
+      this.sessionId = guardada;
+      return historial;
+    } catch (e) {
+      console.warn('[TreeFlow] No se pudo recuperar la conversación con el asesor', e);
+      return null;
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  }
+
+  /** Vuelve a pintar la conversación recuperada, sin sonido ni retraso de
+   *  respuesta (son de los mensajes que llegan), y reabre el canal del asesor. */
+  retomarAtencion({ messages = [] }) {
+    this.messages = [];
+    messages.forEach(({ role, text, sender_name: nombre }) => {
+      if (role === 'system') {
+        this.addAviso(text);
+        return;
+      }
+      const sender = role === 'user' ? 'user' : 'bot';
+      const asesor = role === 'agent' ? nombre || 'Asesor' : null;
+      this.burbujasDe(text, sender, asesor).forEach((burbuja) => this.pintarBurbuja(burbuja, sender, asesor, null));
+      this.messages.push({ content: text, sender, suggestions: [], timestamp: new Date() });
+    });
+    this.enAtencion = true;
+    this.conectarAsesor();
   }
 
   getConfiguration() {
@@ -1220,23 +1297,24 @@ class TreeFlowWidget extends HTMLElement {
   // sale una sola burbuja, como siempre. Devuelve la promesa de la entrega: con
   // «Retraso de respuesta» activo, las burbujas siguientes tardan en llegar.
   addMessage(content, sender, suggestions = [], debugData = null, senderName = null) {
-    const rico = this.contenidoRico(content, sender, senderName);
-    const trozos = rico ? partirEnBurbujas(rico.valor) : null;
-    let burbujas;
-    if (trozos) {
-      burbujas = trozos
-        .map((trozo) => ({ html: renderRichMessage(trozo) }))
-        .filter((burbuja) => burbuja.html.trim() !== '');
-    } else if (rico) {
-      burbujas = [{ html: renderRichMessage(rico.valor) }];
-    } else {
-      burbujas = [{ texto: content }];
-    }
+    const burbujas = this.burbujasDe(content, sender, senderName);
     const entrega = this.entregarBurbujas(burbujas, { sender, suggestions, debugData, senderName });
     this.messages.push({ content, sender, suggestions, timestamp: new Date() });
     // Lo del bot y lo del asesor suenan, si está activado; lo que escribe el visitante, no.
     if (sender === 'bot') this.avisarConSonido();
     return entrega;
+  }
+
+  /** En qué burbujas se pinta un mensaje. */
+  burbujasDe(content, sender, senderName) {
+    const rico = this.contenidoRico(content, sender, senderName);
+    const trozos = rico ? partirEnBurbujas(rico.valor) : null;
+    if (trozos) {
+      return trozos
+        .map((trozo) => ({ html: renderRichMessage(trozo) }))
+        .filter((burbuja) => burbuja.html.trim() !== '');
+    }
+    return rico ? [{ html: renderRichMessage(rico.valor) }] : [{ texto: content }];
   }
 
   // ── Sonido al llegar un mensaje (v1.3.20) ─────────────────────────────────
@@ -2297,6 +2375,9 @@ class TreeFlowWidget extends HTMLElement {
     const estado = data && data.transfer && data.transfer.status;
     if (estado === 'pending_human' || estado === 'human_active') {
       this.enAtencion = true;
+      // Lo decide la opción «Guardar la conversación del widget» de la transferencia.
+      if (data.transfer.persist_chat) this.guardarSesion();
+      else this.olvidarSesion(this.sessionId);
       this.conectarAsesor();
     }
   }
@@ -2368,6 +2449,7 @@ class TreeFlowWidget extends HTMLElement {
         this.hideTyping();
         this.addAviso(datos.message || 'La atención con el asesor ha finalizado.');
         this.enAtencion = false;
+        this.olvidarSesion(this.sessionId);
         this.cerrarSocketAsesor();
         break;
       default:
@@ -2386,6 +2468,7 @@ class TreeFlowWidget extends HTMLElement {
 
   avisarSalida() {
     this.enAtencion = false;
+    this.olvidarSesion(this.sessionId);
     this.cerrarSocketAsesor();
     try {
       fetch(`${this.baseDelBackend()}/live-chat/visitor/${encodeURIComponent(this.sessionId)}/leave`, {
